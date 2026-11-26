@@ -63,6 +63,7 @@ static const UINT ID_RESET     = 2004;
 static const UINT ID_EXIT      = 2005;
 static const UINT ID_LOG       = 2006;
 static const UINT ID_LOGDIR    = 2007;
+static const UINT ID_CSV       = 2008;
 static const UINT ID_RULE_BASE = 3000;
 
 static const wchar_t* APP_TITLE = L"NetVar repeater";
@@ -76,6 +77,7 @@ struct Snapshot
     DWORD cmdResult;
     NvrReplyHeader h;
     std::vector<NvrRuleStatus> rules;
+    std::vector<NvrIdEntry> ids;
 
     Snapshot() : ok(false), cmdResult(0) { std::memset(&h, 0, sizeof(h)); }
 };
@@ -102,8 +104,14 @@ static HWND g_edSave = nullptr, g_edApply = nullptr, g_edNext = nullptr, g_edClo
 static HWND g_adHelp = nullptr, g_adList = nullptr, g_adBtn[4] = { nullptr, nullptr, nullptr, nullptr };
 static HWND g_setHelp = nullptr, g_setLogLabel = nullptr, g_setLogEdit = nullptr;
 static HWND g_setPpsLabel = nullptr, g_setPpsEdit = nullptr, g_setOpenLog = nullptr;
+static HWND g_setNvOn = nullptr, g_setNvIntLabel = nullptr, g_setNvIntEdit = nullptr;
+static HWND g_setNvPortsLabel = nullptr, g_setNvPortsEdit = nullptr, g_setOpenCsv = nullptr;
+static HWND g_setNvMaxLabel = nullptr, g_setNvMaxEdit = nullptr;
 
-static HWND g_stWin = nullptr, g_stLabel = nullptr, g_stList = nullptr;
+static HWND g_stWin = nullptr, g_stLabel = nullptr, g_stList = nullptr, g_stTab = nullptr, g_stIdList = nullptr;
+static int g_stCurTab = 0;
+static Snapshot g_idSnap;                      // ostatnia odpowiedz NETVAR (tabela ID)
+static std::vector<std::vector<std::wstring> > g_stIdCache;
 static HWND g_stBtn[4] = { nullptr, nullptr, nullptr, nullptr };
 static std::wstring g_stLabelText;
 static std::vector<std::vector<std::wstring> > g_stCache;
@@ -219,10 +227,12 @@ static std::wstring FormatBytes(uint64_t b)
     return Num(whole) + L"." + Num(frac) + L" " + units[i];
 }
 
-static std::wstring RuleText(uint32_t src, uint16_t lport, uint32_t dst, uint16_t dport)
+static std::wstring RuleText(uint32_t src, uint16_t lport, uint32_t dst, uint16_t dport,
+                             const std::string& ids = std::string())
 {
     return W(NvrIpToString(src)) + L":" + Num(lport) + L"  ->  " +
-           W(NvrIpToString(dst)) + L":" + Num(dport);
+           W(NvrIpToString(dst)) + L":" + Num(dport) +
+           (ids.empty() ? std::wstring() : L"  id:" + W(ids));
 }
 
 static std::wstring IfText(const NvrIfInfo& i, bool withIdx)
@@ -323,6 +333,19 @@ static bool Transact(uint32_t cmd, Snapshot& out, DWORD timeoutMs)
             if (n)
                 std::memcpy(&s.rules[0], buf.data() + sizeof(NvrReplyHeader),
                             n * sizeof(NvrRuleStatus));
+
+            // tabela wykrytych ID (odpowiedz na NVR_CMD_NETVAR)
+            const size_t idOffset = sizeof(NvrReplyHeader) + static_cast<size_t>(n) * sizeof(NvrRuleStatus);
+            if (got > idOffset)
+            {
+                uint32_t nIds = s.h.idCount;
+                const uint32_t maxIds = static_cast<uint32_t>((got - idOffset) / sizeof(NvrIdEntry));
+                if (nIds > maxIds) nIds = maxIds;
+
+                s.ids.resize(nIds);
+                if (nIds)
+                    std::memcpy(&s.ids[0], buf.data() + idOffset, nIds * sizeof(NvrIdEntry));
+            }
 
             s.cmdResult = s.h.commandResult;
             s.ok = true;
@@ -543,6 +566,15 @@ static void RefreshStatus(DWORD timeoutMs)
         g_snap = Snapshot();
     }
 
+    if (g_stWin && g_stCurTab == 1)    // tabela ID tylko gdy zakladka jest widoczna
+    {
+        Snapshot ids;
+        if (Transact(NVR_CMD_NETVAR, ids, timeoutMs))
+            g_idSnap = ids;
+        else if (g_failCount >= 3)
+            g_idSnap = Snapshot();
+    }
+
     UpdateAllViews();
 }
 
@@ -576,14 +608,18 @@ static std::wstring BuildPopupText()
         t += Utf8ToWide(s.h.message) + L"\r\n";
 
     t += L"Przechwycone: " + Num(s.h.totalSeen) + L"   bez reguły: " + Num(s.h.totalIgnored) +
-         L"   pętla/wirtualne: " + Num(s.h.totalLoopDropped);
+         L"   pętla/wyłączone: " + Num(s.h.totalLoopDropped);
+
+    if (s.h.netvarEnabled)
+        t += L"\r\nNetVar: wpisy: " + Num(s.h.idTotal) + L"   dane: " + Num(s.h.totalNetvar) +
+             L"   inne typy: " + Num(s.h.totalNetvarOther) + L"   zła dł.: " + Num(s.h.totalNetvarRejected);
 
     const size_t maxShow = 12;
     for (size_t i = 0; i < s.rules.size() && i < maxShow; ++i)
     {
         const NvrRuleStatus& r = s.rules[i];
 
-        t += L"\r\n#" + Num(i + 1) + L"  " + RuleText(r.srcIp, r.listenPort, r.dstIp, r.dstPort) +
+        t += L"\r\n#" + Num(i + 1) + L"  " + RuleText(r.srcIp, r.listenPort, r.dstIp, r.dstPort, std::string(r.idText)) +
              L"   odebr. " + Num(r.received) + L" (" + FormatBytes(r.bytesReceived) + L")" +
              L" · przek. " + Num(r.forwarded) + L" (" + FormatBytes(r.bytesForwarded) + L")" +
              L" · błędy " + Num(r.errors) + L" · pomin. " + Num(r.skipped);
@@ -684,20 +720,31 @@ static void PopupHide()
 }
 
 // ------------------------------------------------------------
-// Okno statusu: tabela regul + przyciski
+// Okno statusu: zakladki "Reguly" i "Wykryte ID NetVar" + przyciski
 // ------------------------------------------------------------
-static const int ID_ST_START = 5001, ID_ST_STOP = 5002, ID_ST_RESET = 5003, ID_ST_EDIT = 5004;
+static const int ID_ST_START = 5001, ID_ST_STOP = 5002, ID_ST_RESET = 5003, ID_ST_EDIT = 5004, ID_ST_TAB = 5005;
 
 struct ColDef { const wchar_t* title; int width; bool right; };
 static const ColDef kCols[] =
 {
     { L"#",                30,  false }, { L"Nadawca",         100, false }, { L"Port odb.",  65, true },
-    { L"Cel",             110,  false }, { L"Port cel.",        65, true  }, { L"Odebrane",   75, true },
-    { L"Przekazane",       80,  true  }, { L"Błędy",            55, true  }, { L"Pominięte",  70, true },
-    { L"Odebrano (dane)",  95,  true  }, { L"Wysłano (dane)",   95, true  },
+    { L"ID listy",         90,  false }, { L"Cel",             110, false }, { L"Port cel.",  65, true },
+    { L"Odebrane",         75,  true  }, { L"Przekazane",       80, true  }, { L"Błędy",      55, true },
+    { L"Pominięte",        70,  true  }, { L"Odebrano (dane)",  95, true  }, { L"Wysłano (dane)", 95, true },
     { L"Karta odbiorcza", 210,  false }, { L"Karta wysyłająca", 280, false }
 };
 static const int NCOLS = sizeof(kCols) / sizeof(kCols[0]);
+
+static const ColDef kIdCols[] =
+{
+    { L"Nadawca (IP)",    110, false }, { L"Port",          55, true  }, { L"ID listy",      65, true },
+    { L"Typ wiadomości",  190, false },
+    { L"Pack variables",   95, false }, { L"Zmiennych",     75, true  }, { L"Rozmiar [B]",   80, true },
+    { L"Flagi",           120, false }, { L"Checksum",     110, false }, { L"Pakietów",      80, true },
+    { L"Ostatni licznik",  95, true  }, { L"Pierwszy pakiet", 140, false }, { L"Ostatni pakiet", 140, false },
+    { L"Karta odbiorcza", 200, false }, { L"Użyte w regule", 330, false }
+};
+static const int NIDCOLS = sizeof(kIdCols) / sizeof(kIdCols[0]);
 
 static std::wstring BuildStatusHeader()
 {
@@ -715,10 +762,27 @@ static std::wstring BuildStatusHeader()
             t += L"     Czas pracy: " + FormatDuration(s.h.nowTime - s.h.startTime);
     }
     t += L"\r\nPrzechwycone pakiety: " + Num(s.h.totalSeen) + L"     bez pasującej reguły: " +
-         Num(s.h.totalIgnored) + L"     odrzucone (pętla / karty wirtualne): " + Num(s.h.totalLoopDropped);
+         Num(s.h.totalIgnored) + L"     odrzucone (pętla / karty wyłączone): " + Num(s.h.totalLoopDropped);
     t += L"\r\nUstawienia: limit: " +
          (s.h.maxPps ? Num(s.h.maxPps) + L" pakietów/s na regułę" : std::wstring(L"brak")) +
          L"     log: do " + Num(s.h.logMaxMb) + L" MB (" + NvrLogPath() + L")";
+
+    if (s.h.netvarEnabled)
+    {
+        t += L"\r\nLog ID NetVar: WŁĄCZONY - wykryte wpisy: " + Num(s.h.idTotal) +
+             L" (limit " + Num(s.h.netvarMaxEntries) + L")" +
+             L"     telegramy danych: " + Num(s.h.totalNetvar) +
+             L"     inne typy (≠ 0): " + Num(s.h.totalNetvarOther) +
+             L"     zła długość: " + Num(s.h.totalNetvarRejected) +
+             L"     nie-NetVar: " + Num(s.h.totalNonNetvar);
+        if (s.h.idOverflow)
+            t += L"     POMINIĘTE po limicie wpisów: " + Num(s.h.idOverflow);
+        if (s.h.idTotal > NVR_MAX_IDS)
+            t += L"     (tabela pokazuje pierwsze " + Num(NVR_MAX_IDS) + L", pełna lista w CSV)";
+        t += L"     plik: " + NvrNetvarCsvPath();
+    }
+    else
+        t += L"\r\nLog ID NetVar: wyłączony (włącz w oknie konfiguracji, zakładka Ustawienia)";
 
     if (s.h.lastError != 0)
         t += L"\r\nBłąd: " + ErrText(s.h.lastError);
@@ -736,6 +800,7 @@ static std::vector<std::wstring> RowTexts(size_t i, const NvrRuleStatus& r)
     v.push_back(Num(i + 1));
     v.push_back(r.srcIp == 0 ? L"0.0.0.0 (dowolny)" : W(NvrIpToString(r.srcIp)));
     v.push_back(Num(r.listenPort));
+    v.push_back(r.idText[0] ? W(std::string(r.idText)) : std::wstring(L"wszystkie"));
     v.push_back(W(NvrIpToString(r.dstIp)));
     v.push_back(Num(r.dstPort));
     v.push_back(Num(r.received));
@@ -747,6 +812,91 @@ static std::vector<std::wstring> RowTexts(size_t i, const NvrRuleStatus& r)
     v.push_back(r.rxIf.ifIdx ? IfText(r.rxIf, true) : std::wstring(L"(jeszcze brak pakietów)"));
     v.push_back(TxText(r, true));
     return v;
+}
+
+static std::wstring Hex2(unsigned v)
+{
+    wchar_t b[16];
+    wsprintfW(b, L"0x%02X", v & 0xFFu);
+    return b;
+}
+
+static std::vector<std::wstring> IdRowTexts(const NvrIdEntry& e)
+{
+    std::vector<std::wstring> v;
+    v.push_back(W(NvrIpToString(e.srcIp)));
+    v.push_back(Num(e.port));
+    // Flags / Checksum / Items / SubIndex maja znaczenie tylko dla typu 0 (dane zmiennych)
+    const bool data = (e.msgType == 0);
+
+    v.push_back(Num(e.listId));
+    v.push_back(Num(e.msgType) + L" - " + Utf8ToWide(NvrMsgTypeName(e.msgType)));
+    v.push_back(!data ? L"-" : e.mode == 1 ? L"TAK" : e.mode == 2 ? L"NIE" : e.mode == 3 ? L"MIESZANA" : L"?");
+    v.push_back(data ? Num(e.varCount) : std::wstring(L"-"));
+    v.push_back(e.minLen == e.maxLen ? Num(e.minLen) : Num(e.minLen) + L"-" + Num(e.maxLen));
+    v.push_back(data ? Hex2(e.flags) + ((e.flags & 2) ? L" (suma żądana)" : L"") : std::wstring(L"-"));
+    v.push_back(data ? Hex2(e.checksum) + (e.checksumChanged ? L" (zmienny)" : L"") : std::wstring(L"-"));
+    v.push_back(Num(e.packets));
+    v.push_back(Num(e.lastCounter));
+    v.push_back(FormatTime(e.firstSeen));
+    v.push_back(FormatTime(e.lastSeen));
+    v.push_back(e.rxIf.ifIdx ? IfText(e.rxIf, false) : std::wstring(L"-"));
+
+    if (e.ruleCount == 0)
+        v.push_back(L"NIE");
+    else
+    {
+        std::wstring u = L"TAK: ";
+        for (uint32_t k = 0; k < e.ruleCount && k < 4; ++k)
+        {
+            if (k) u += L", ";
+            const size_t idx = e.rules[k];
+            u += L"#" + Num(idx);
+            if (idx >= 1 && idx <= g_snap.rules.size())
+                u += L" (-> " + W(NvrIpToString(g_snap.rules[idx - 1].dstIp)) + L":" + Num(g_snap.rules[idx - 1].dstPort) + L")";
+        }
+        if (e.ruleCount > 4)
+            u += L" +" + Num(e.ruleCount - 4);
+        v.push_back(u);
+    }
+    return v;
+}
+
+// Aktualizacja tabeli w miejscu (tylko zmienione komorki), bez migotania.
+static void SyncList(HWND list, std::vector<std::vector<std::wstring> >& cache,
+                     const std::vector<std::vector<std::wstring> >& rows, int ncols)
+{
+    int cnt = ListView_GetItemCount(list);
+
+    while (cnt < static_cast<int>(rows.size()))
+    {
+        LVITEM it;
+        std::memset(&it, 0, sizeof(it));
+        it.mask = LVIF_TEXT;
+        it.iItem = cnt;
+        it.pszText = const_cast<LPWSTR>(L"");
+        ListView_InsertItem(list, &it);
+        ++cnt;
+        cache.push_back(std::vector<std::wstring>(static_cast<size_t>(ncols)));
+    }
+    while (cnt > static_cast<int>(rows.size()))
+    {
+        ListView_DeleteItem(list, --cnt);
+        cache.pop_back();
+    }
+
+    for (size_t i = 0; i < rows.size(); ++i)
+    {
+        for (int c = 0; c < ncols; ++c)
+        {
+            if (cache[i][static_cast<size_t>(c)] != rows[i][static_cast<size_t>(c)])
+            {
+                cache[i][static_cast<size_t>(c)] = rows[i][static_cast<size_t>(c)];
+                ListView_SetItemText(list, static_cast<int>(i), c,
+                                     const_cast<LPWSTR>(rows[i][static_cast<size_t>(c)].c_str()));
+            }
+        }
+    }
 }
 
 static void UpdateStatusWindow()
@@ -761,37 +911,18 @@ static void UpdateStatusWindow()
         SetWindowTextW(g_stLabel, header.c_str());
     }
 
-    const size_t n = g_snap.rules.size();
-    int cnt = ListView_GetItemCount(g_stList);
+    std::vector<std::vector<std::wstring> > rows;
+    for (size_t i = 0; i < g_snap.rules.size(); ++i)
+        rows.push_back(RowTexts(i, g_snap.rules[i]));
+    SyncList(g_stList, g_stCache, rows, NCOLS);
 
-    while (cnt < static_cast<int>(n))
+    if (g_stCurTab == 1)
     {
-        LVITEM it;
-        std::memset(&it, 0, sizeof(it));
-        it.mask = LVIF_TEXT;
-        it.iItem = cnt;
-        it.pszText = const_cast<LPWSTR>(L"");
-        ListView_InsertItem(g_stList, &it);
-        ++cnt;
-        g_stCache.push_back(std::vector<std::wstring>(NCOLS));
-    }
-    while (cnt > static_cast<int>(n))
-    {
-        ListView_DeleteItem(g_stList, --cnt);
-        g_stCache.pop_back();
-    }
-
-    for (size_t i = 0; i < n; ++i)
-    {
-        const std::vector<std::wstring> row = RowTexts(i, g_snap.rules[i]);
-        for (int c = 0; c < NCOLS; ++c)
-        {
-            if (g_stCache[i][c] != row[c])
-            {
-                g_stCache[i][c] = row[c];
-                ListView_SetItemText(g_stList, static_cast<int>(i), c, const_cast<LPWSTR>(row[c].c_str()));
-            }
-        }
+        std::vector<std::vector<std::wstring> > idRows;
+        if (g_idSnap.ok)
+            for (size_t i = 0; i < g_idSnap.ids.size(); ++i)
+                idRows.push_back(IdRowTexts(g_idSnap.ids[i]));
+        SyncList(g_stIdList, g_stIdCache, idRows, NIDCOLS);
     }
 
     const bool avail = g_snap.ok && !g_cmdBusy;
@@ -800,18 +931,58 @@ static void UpdateStatusWindow()
     EnableWindow(g_stBtn[2], avail);
 }
 
+static void ShowStatusTab(int t)
+{
+    g_stCurTab = t;
+    TabCtrl_SetCurSel(g_stTab, t);
+    ShowWindow(g_stList, t == 0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_stIdList, t == 1 ? SW_SHOW : SW_HIDE);
+
+    if (t == 1)
+        RefreshStatus(300);
+}
+
 static void LayoutStatus(HWND hwnd)
 {
     RECT rc;
     GetClientRect(hwnd, &rc);
     const int w = rc.right, h = rc.bottom;
 
-    MoveWindow(g_stLabel, 10, 8, w - 20, 92, TRUE);
-    MoveWindow(g_stList, 8, 104, w - 16, h - 104 - 46, TRUE);
+    MoveWindow(g_stLabel, 10, 8, w - 20, 118, TRUE);
+
+    const int ty = 130;
+    MoveWindow(g_stTab, 8, ty, w - 16, h - ty - 46, TRUE);
+
+    RECT pg = { 8, ty, w - 8, h - 46 };
+    TabCtrl_AdjustRect(g_stTab, FALSE, &pg);
+    MoveWindow(g_stList, pg.left + 2, pg.top + 2, pg.right - pg.left - 4, pg.bottom - pg.top - 4, TRUE);
+    MoveWindow(g_stIdList, pg.left + 2, pg.top + 2, pg.right - pg.left - 4, pg.bottom - pg.top - 4, TRUE);
+
     MoveWindow(g_stBtn[0], 8, h - 38, 90, 30, TRUE);
     MoveWindow(g_stBtn[1], 104, h - 38, 90, 30, TRUE);
     MoveWindow(g_stBtn[2], 200, h - 38, 90, 30, TRUE);
     MoveWindow(g_stBtn[3], w - 188, h - 38, 180, 30, TRUE);
+}
+
+static HWND MakeReportList(HWND parent, const ColDef* cols, int n)
+{
+    HWND list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+        0, 0, 0, 0, parent, nullptr, g_inst, nullptr);
+    ListView_SetExtendedListViewStyle(list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
+
+    for (int c = 0; c < n; ++c)
+    {
+        LVCOLUMN col;
+        std::memset(&col, 0, sizeof(col));
+        col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+        col.fmt = cols[c].right ? LVCFMT_RIGHT : LVCFMT_LEFT;
+        col.cx = cols[c].width;
+        col.pszText = const_cast<LPWSTR>(cols[c].title);
+        ListView_InsertColumn(list, c, &col);
+    }
+    SendMessageW(list, WM_SETFONT, reinterpret_cast<WPARAM>(g_uiFont), TRUE);
+    return list;
 }
 
 static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -822,23 +993,23 @@ static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         {
             g_stLabel = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
                 0, 0, 0, 0, hwnd, nullptr, g_inst, nullptr);
+            SendMessageW(g_stLabel, WM_SETFONT, reinterpret_cast<WPARAM>(g_uiFont), TRUE);
 
-            g_stList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-                0, 0, 0, 0, hwnd, nullptr, g_inst, nullptr);
-            ListView_SetExtendedListViewStyle(g_stList,
-                LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
-
-            for (int c = 0; c < NCOLS; ++c)
+            g_stTab = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP,
+                0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_ST_TAB)), g_inst, nullptr);
+            SendMessageW(g_stTab, WM_SETFONT, reinterpret_cast<WPARAM>(g_uiFont), TRUE);
+            const wchar_t* tabs[2] = { L"Reguły", L"Wykryte ID NetVar" };
+            for (int i = 0; i < 2; ++i)
             {
-                LVCOLUMN col;
-                std::memset(&col, 0, sizeof(col));
-                col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
-                col.fmt = kCols[c].right ? LVCFMT_RIGHT : LVCFMT_LEFT;
-                col.cx = kCols[c].width;
-                col.pszText = const_cast<LPWSTR>(kCols[c].title);
-                ListView_InsertColumn(g_stList, c, &col);
+                TCITEM ti;
+                std::memset(&ti, 0, sizeof(ti));
+                ti.mask = TCIF_TEXT;
+                ti.pszText = const_cast<LPWSTR>(tabs[i]);
+                TabCtrl_InsertItem(g_stTab, i, &ti);
             }
+
+            g_stList = MakeReportList(hwnd, kCols, NCOLS);
+            g_stIdList = MakeReportList(hwnd, kIdCols, NIDCOLS);
 
             const wchar_t* names[4] = { L"Start", L"Stop", L"Reset", L"Edytuj konfigurację..." };
             const int ids[4] = { ID_ST_START, ID_ST_STOP, ID_ST_RESET, ID_ST_EDIT };
@@ -848,8 +1019,10 @@ static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ids[i])), g_inst, nullptr);
                 SendMessageW(g_stBtn[i], WM_SETFONT, reinterpret_cast<WPARAM>(g_uiFont), TRUE);
             }
-            SendMessageW(g_stLabel, WM_SETFONT, reinterpret_cast<WPARAM>(g_uiFont), TRUE);
-            SendMessageW(g_stList, WM_SETFONT, reinterpret_cast<WPARAM>(g_uiFont), TRUE);
+
+            LayoutStatus(hwnd);
+            g_stCurTab = 0;
+            ShowWindow(g_stIdList, SW_HIDE);
             return 0;
         }
 
@@ -860,8 +1033,16 @@ static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_GETMINMAXINFO:
         {
             MINMAXINFO* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-            mmi->ptMinTrackSize.x = 640;
-            mmi->ptMinTrackSize.y = 300;
+            mmi->ptMinTrackSize.x = 700;
+            mmi->ptMinTrackSize.y = 400;
+            return 0;
+        }
+
+        case WM_NOTIFY:
+        {
+            NMHDR* nh = reinterpret_cast<NMHDR*>(lp);
+            if (nh->hwndFrom == g_stTab && nh->code == TCN_SELCHANGE)
+                ShowStatusTab(TabCtrl_GetCurSel(g_stTab));
             return 0;
         }
 
@@ -883,9 +1064,14 @@ static LRESULT CALLBACK StatusProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_DESTROY:
             g_stWin = nullptr;
             g_stList = nullptr;
+            g_stIdList = nullptr;
+            g_stTab = nullptr;
             g_stLabel = nullptr;
+            g_stCurTab = 0;
             g_stLabelText.clear();
             g_stCache.clear();
+            g_stIdCache.clear();
+            g_idSnap = Snapshot();
             return 0;
     }
 
@@ -902,7 +1088,7 @@ static void OpenStatusWindow()
     }
 
     g_stWin = CreateWindowExW(0, L"NvrStatus", L"NetVar repeater - status", WS_OVERLAPPEDWINDOW,
-                              CW_USEDEFAULT, CW_USEDEFAULT, 1060, 420, nullptr, nullptr, g_inst, nullptr);
+                              CW_USEDEFAULT, CW_USEDEFAULT, 1160, 520, nullptr, nullptr, g_inst, nullptr);
     if (!g_stWin)
         return;
 
@@ -926,6 +1112,20 @@ static void OpenLog()
     ShellExecuteW(nullptr, L"open", L"notepad.exe", (L"\"" + path + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
 }
 
+static void OpenCsv()
+{
+    const std::wstring path = NvrNetvarCsvPath();
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+    {
+        MessageBoxW(g_window,
+                    (L"Plik jeszcze nie istnieje:\n" + path +
+                     L"\n\nWłącz „Loguj ID NetVar” w oknie konfiguracji (zakładka Ustawienia) i poczekaj na pakiety NetVar.").c_str(),
+                    APP_TITLE, MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 static void OpenLogFolder()
 {
     const std::wstring path = NvrLogPath();
@@ -940,8 +1140,8 @@ static void OpenLogFolder()
 // ------------------------------------------------------------
 static const int ID_ED_SAVE = 4001, ID_ED_APPLY = 4002, ID_ED_NEXT = 4003, ID_ED_CLOSE = 4004;
 static const int ID_AD_RX = 4010, ID_AD_TX = 4011, ID_AD_DEF = 4012, ID_AD_REFRESH = 4013;
-static const int ID_SET_OPENLOG = 4020;
-static const int ID_CTL_TAB = 6000, ID_CTL_RULES = 6001, ID_CTL_LOGMB = 6002, ID_CTL_PPS = 6003, ID_CTL_ADLIST = 6004;
+static const int ID_SET_OPENLOG = 4020, ID_SET_NVON = 4021, ID_SET_OPENCSV = 4022;
+static const int ID_CTL_TAB = 6000, ID_CTL_RULES = 6001, ID_CTL_LOGMB = 6002, ID_CTL_PPS = 6003, ID_CTL_ADLIST = 6004, ID_CTL_NVINT = 6005, ID_CTL_NVPORTS = 6006, ID_CTL_NVMAX = 6007;
 static const UINT_PTR ID_ED_TIMER = 1;
 
 struct AdRow
@@ -1267,6 +1467,44 @@ static bool CollectSettings(NvrSettingsFile& out, std::wstring& err)
         return false;
     }
 
+    out.netvarLog = (SendMessageW(g_setNvOn, BM_GETCHECK, 0, 0) == BST_CHECKED);
+
+    GetWindowTextW(g_setNvIntEdit, b, 32);
+    if (!NvrParseUInt(NvrTrim(WideToUtf8(b)), 1, 3600, out.netvarIntervalS))
+    {
+        err = L"Interwał zapisu CSV: podaj liczbę całkowitą sekund od 1 do 3600.";
+        return false;
+    }
+
+    GetWindowTextW(g_setNvMaxEdit, b, 32);
+    if (!NvrParseUInt(NvrTrim(WideToUtf8(b)), 16, 10000, out.netvarMaxEntries))
+    {
+        err = L"Maksymalna liczba wpisów: podaj liczbę całkowitą od 16 do 10000.";
+        return false;
+    }
+
+    {
+        wchar_t pb[256];
+        GetWindowTextW(g_setNvPortsEdit, pb, 256);
+        std::vector<uint16_t> ports;
+        std::string perr;
+        if (!NvrParsePortList(WideToUtf8(pb), ports, perr))
+        {
+            err = L"Porty monitora NetVar: " + W(perr);
+            return false;
+        }
+        if (ports.empty())
+        {
+            if (out.netvarLog)
+            {
+                err = L"Porty monitora NetVar: podaj co najmniej jeden port (np. 1202).";
+                return false;
+            }
+        }
+        else
+            out.netvarPorts = ports;
+    }
+
     out.adapters.clear();
     for (size_t i = 0; i < g_adRows.size(); ++i)
     {
@@ -1362,6 +1600,14 @@ static void ShowTab(int t)
     ShowWindow(g_setPpsLabel, s);
     ShowWindow(g_setPpsEdit, s);
     ShowWindow(g_setOpenLog, s);
+    ShowWindow(g_setNvOn, s);
+    ShowWindow(g_setNvIntLabel, s);
+    ShowWindow(g_setNvIntEdit, s);
+    ShowWindow(g_setNvPortsLabel, s);
+    ShowWindow(g_setNvPortsEdit, s);
+    ShowWindow(g_setNvMaxLabel, s);
+    ShowWindow(g_setNvMaxEdit, s);
+    ShowWindow(g_setOpenCsv, s);
 
     SetFocus(t == 0 ? g_editCtl : t == 1 ? g_adList : g_setLogEdit);
     EditorUpdateInfo();
@@ -1382,8 +1628,8 @@ static void LayoutEditor(HWND hwnd)
     const int pw = (pg.right - 6) - x0, ph = (pg.bottom - 6) - y0;
 
     // Reguly
-    MoveWindow(g_edHelp, x0, y0, pw, 34, TRUE);
-    MoveWindow(g_editCtl, x0, y0 + 38, pw, ph - 38, TRUE);
+    MoveWindow(g_edHelp, x0, y0, pw, 50, TRUE);
+    MoveWindow(g_editCtl, x0, y0 + 54, pw, ph - 54, TRUE);
 
     // Karty
     MoveWindow(g_adHelp, x0, y0, pw, 34, TRUE);
@@ -1396,11 +1642,19 @@ static void LayoutEditor(HWND hwnd)
 
     // Ustawienia
     MoveWindow(g_setHelp, x0, y0, pw, 34, TRUE);
-    MoveWindow(g_setLogLabel, x0, y0 + 52, 330, 22, TRUE);
-    MoveWindow(g_setLogEdit, x0 + 340, y0 + 48, 80, 24, TRUE);
-    MoveWindow(g_setPpsLabel, x0, y0 + 90, 330, 22, TRUE);
-    MoveWindow(g_setPpsEdit, x0 + 340, y0 + 86, 80, 24, TRUE);
-    MoveWindow(g_setOpenLog, x0, y0 + 132, 150, 28, TRUE);
+    MoveWindow(g_setLogLabel, x0, y0 + 44, 400, 22, TRUE);
+    MoveWindow(g_setLogEdit, x0 + 410, y0 + 40, 80, 24, TRUE);
+    MoveWindow(g_setPpsLabel, x0, y0 + 76, 400, 22, TRUE);
+    MoveWindow(g_setPpsEdit, x0 + 410, y0 + 72, 80, 24, TRUE);
+    MoveWindow(g_setNvOn, x0, y0 + 112, pw, 24, TRUE);
+    MoveWindow(g_setNvIntLabel, x0 + 20, y0 + 146, 380, 22, TRUE);
+    MoveWindow(g_setNvIntEdit, x0 + 410, y0 + 142, 80, 24, TRUE);
+    MoveWindow(g_setNvPortsLabel, x0 + 20, y0 + 178, 380, 22, TRUE);
+    MoveWindow(g_setNvPortsEdit, x0 + 410, y0 + 174, 260, 24, TRUE);
+    MoveWindow(g_setNvMaxLabel, x0 + 20, y0 + 210, 380, 22, TRUE);
+    MoveWindow(g_setNvMaxEdit, x0 + 410, y0 + 206, 80, 24, TRUE);
+    MoveWindow(g_setOpenLog, x0, y0 + 248, 150, 28, TRUE);
+    MoveWindow(g_setOpenCsv, x0 + 160, y0 + 248, 230, 28, TRUE);
 
     MoveWindow(g_edInfo, 8, h - 68, w - 16, 20, TRUE);
     MoveWindow(g_edSave,  8, h - 38, 100, 30, TRUE);
@@ -1438,7 +1692,8 @@ static LRESULT CALLBACK EditorProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             // Reguly
             g_edHelp = MakeChild(hwnd, L"STATIC",
                 L"Reguła: ip_nadawcy port_odbiorczy ip_docelowy port_docelowy   (0.0.0.0 = dowolny nadawca, "
-                L"ip docelowy może być broadcast, # = komentarz).  Skróty: Ctrl+S zapisz, Ctrl+A zaznacz wszystko, "
+                L"ip docelowy może być broadcast, # = komentarz).  Opcjonalne piąte pole: id:LISTA - tylko wybrane ID NetVar, "
+                L"np. id:7+100-110 (bez id: przekazywane są wszystkie pakiety).  Skróty: Ctrl+S zapisz, Ctrl+A zaznacz wszystko, "
                 L"Esc zamknij, Ctrl+Tab do przycisków.",
                 SS_LEFT | SS_NOPREFIX, 0, 0, g_uiFont);
             g_editCtl = MakeChild(hwnd, L"EDIT", L"",
@@ -1477,6 +1732,19 @@ static LRESULT CALLBACK EditorProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_setPpsLabel = MakeChild(hwnd, L"STATIC", L"Limit pakietów/s na regułę (ochrona przed pętlą, 0 = bez limitu):", SS_LEFT | SS_NOPREFIX, 0, 0, g_uiFont);
             g_setPpsEdit = MakeChild(hwnd, L"EDIT", L"", WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE, ID_CTL_PPS, g_uiFont);
             g_setOpenLog = MakeChild(hwnd, L"BUTTON", L"Otwórz log", WS_TABSTOP | BS_PUSHBUTTON, 0, ID_SET_OPENLOG, g_uiFont);
+            g_setNvOn = MakeChild(hwnd, L"BUTTON",
+                L"Loguj ID NetVar: wykrywaj nadawców i ID list (zapis do netvar_ids.csv, niezależnie od reguł)",
+                WS_TABSTOP | BS_AUTOCHECKBOX, 0, ID_SET_NVON, g_uiFont);
+            g_setNvIntLabel = MakeChild(hwnd, L"STATIC", L"Aktualizuj plik CSV co [s, 1-3600]:", SS_LEFT | SS_NOPREFIX, 0, 0, g_uiFont);
+            g_setNvIntEdit = MakeChild(hwnd, L"EDIT", L"", WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE, ID_CTL_NVINT, g_uiFont);
+            g_setNvPortsLabel = MakeChild(hwnd, L"STATIC", L"Porty nasłuchu monitora (po przecinku, np. 1202,1203):", SS_LEFT | SS_NOPREFIX, 0, 0, g_uiFont);
+            g_setNvPortsEdit = MakeChild(hwnd, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE, ID_CTL_NVPORTS, g_uiFont);
+            g_setNvMaxLabel = MakeChild(hwnd, L"STATIC", L"Maks. liczba wpisów (nadawca/port/typ/ID) [16-10000]:", SS_LEFT | SS_NOPREFIX, 0, 0, g_uiFont);
+            g_setNvMaxEdit = MakeChild(hwnd, L"EDIT", L"", WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE, ID_CTL_NVMAX, g_uiFont);
+            SendMessageW(g_setNvMaxEdit, EM_SETLIMITTEXT, 5, 0);
+            g_setOpenCsv = MakeChild(hwnd, L"BUTTON", L"Otwórz CSV z ID NetVar", WS_TABSTOP | BS_PUSHBUTTON, 0, ID_SET_OPENCSV, g_uiFont);
+            SendMessageW(g_setNvIntEdit, EM_SETLIMITTEXT, 4, 0);
+            SendMessageW(g_setNvPortsEdit, EM_SETLIMITTEXT, 200, 0);
             SendMessageW(g_setLogEdit, EM_SETLIMITTEXT, 4, 0);
             SendMessageW(g_setPpsEdit, EM_SETLIMITTEXT, 7, 0);
 
@@ -1496,6 +1764,15 @@ static LRESULT CALLBACK EditorProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ReadSettingsFile(st);
             SetWindowTextW(g_setLogEdit, Num(st.logMaxMb).c_str());
             SetWindowTextW(g_setPpsEdit, Num(st.maxPps).c_str());
+            SendMessageW(g_setNvOn, BM_SETCHECK, st.netvarLog ? BST_CHECKED : BST_UNCHECKED, 0);
+            SetWindowTextW(g_setNvIntEdit, Num(st.netvarIntervalS).c_str());
+            SetWindowTextW(g_setNvMaxEdit, Num(st.netvarMaxEntries).c_str());
+            {
+                std::wstring ports;
+                for (size_t i = 0; i < st.netvarPorts.size(); ++i)
+                    ports += (i ? L"," : L"") + Num(st.netvarPorts[i]);
+                SetWindowTextW(g_setNvPortsEdit, ports.c_str());
+            }
 
             LoadAdapterRows();
             FillAdapterList();
@@ -1517,8 +1794,8 @@ static LRESULT CALLBACK EditorProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_GETMINMAXINFO:
         {
             MINMAXINFO* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-            mmi->ptMinTrackSize.x = 700;
-            mmi->ptMinTrackSize.y = 380;
+            mmi->ptMinTrackSize.x = 720;
+            mmi->ptMinTrackSize.y = 480;
             return 0;
         }
 
@@ -1581,10 +1858,17 @@ static LRESULT CALLBACK EditorProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     g_edDirty = true;
                 return 0;
             }
-            if (lp != 0 && (reinterpret_cast<HWND>(lp) == g_setLogEdit || reinterpret_cast<HWND>(lp) == g_setPpsEdit))
+            if (lp != 0 && (reinterpret_cast<HWND>(lp) == g_setLogEdit || reinterpret_cast<HWND>(lp) == g_setPpsEdit ||
+                            reinterpret_cast<HWND>(lp) == g_setNvIntEdit || reinterpret_cast<HWND>(lp) == g_setNvPortsEdit ||
+                            reinterpret_cast<HWND>(lp) == g_setNvMaxEdit))
             {
                 if (HIWORD(wp) == EN_CHANGE)
                     g_setDirty = true;
+                return 0;
+            }
+            if (lp != 0 && reinterpret_cast<HWND>(lp) == g_setNvOn)
+            {
+                g_setDirty = true;
                 return 0;
             }
 
@@ -1636,6 +1920,10 @@ static LRESULT CALLBACK EditorProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     OpenLog();
                     return 0;
 
+                case ID_SET_OPENCSV:
+                    OpenCsv();
+                    return 0;
+
                 case ID_ED_CLOSE:
                 case IDCANCEL:
                     SendMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -1677,7 +1965,7 @@ static void OpenEditor()
     }
 
     g_editor = CreateWindowExW(0, L"NvrEditor", L"NetVar repeater - konfiguracja",
-                               WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 860, 560,
+                               WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 900, 600,
                                nullptr, nullptr, g_inst, nullptr);
     if (g_editor)
     {
@@ -1770,7 +2058,7 @@ static void ShowMenu(POINT pt)
     {
         const NvrRuleCfg& r = cfg.rules[i];
         AppendMenuW(menu, MF_STRING, ID_RULE_BASE + static_cast<UINT>(i),
-                    RuleText(r.srcIp, r.listenPort, r.dstIp, r.dstPort).c_str());
+                    RuleText(r.srcIp, r.listenPort, r.dstIp, r.dstPort, NvrFormatIdSpec(r.ids)).c_str());
     }
 
     if (cfg.rules.empty())
@@ -1786,6 +2074,7 @@ static void ShowMenu(POINT pt)
     AppendMenuW(menu, MF_STRING, ID_EDIT, L"Edytuj konfigurację (reguły, karty, ustawienia)...");
     AppendMenuW(menu, MF_STRING, ID_LOG, L"Otwórz log");
     AppendMenuW(menu, MF_STRING, ID_LOGDIR, L"Otwórz folder logu");
+    AppendMenuW(menu, MF_STRING, ID_CSV, L"Otwórz CSV z ID NetVar");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     AppendMenuW(menu, MF_STRING | (avail ? 0 : MF_GRAYED), ID_START, L"Start (wczytaj konfigurację)");
@@ -1947,6 +2236,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 case ID_EDIT:      OpenEditor();               return 0;
                 case ID_LOG:       OpenLog();                  return 0;
                 case ID_LOGDIR:    OpenLogFolder();            return 0;
+                case ID_CSV:       OpenCsv();                  return 0;
                 case ID_START:     StartCommand(NVR_CMD_START); return 0;
                 case ID_STOP:      StartCommand(NVR_CMD_STOP);  return 0;
                 case ID_RESET:     StartCommand(NVR_CMD_RESET); return 0;
