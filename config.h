@@ -1,7 +1,9 @@
 // ============================================================
 // NetVarRepeater - parser pliku konfiguracji (bez zaleznosci od WinAPI)
 //
-// Format linii:  ip_nadawcy  port_odbiorczy  ip_docelowy  port_docelowy
+// Format linii:  ip_nadawcy  port_odbiorczy  ip_docelowy  port_docelowy  [id:LISTA]
+//   LISTA = ID NetVar (CODESYS/WAGO) oddzielone plusem, zakresy z myslnikiem: id:7+100-110
+//   bez id: regula przekazuje wszystkie pakiety z danego portu (i nadawcy).
 // Separatory: spacje, tabulatory lub przecinki. Komentarz: # lub ;
 //
 // Ustawienia (karty sieciowe, limit logu, limit pps) NIE sa juz w tym pliku -
@@ -12,7 +14,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <utility>
 #include <vector>
+
+typedef std::vector<std::pair<uint16_t, uint16_t> > NvrIdRanges;   // zakresy ID listy NetVar (od, do)
 
 struct NvrRuleCfg
 {
@@ -21,6 +26,7 @@ struct NvrRuleCfg
     uint32_t dstIp;
     uint16_t dstPort;
     int      line;
+    NvrIdRanges ids;       // puste = wszystkie pakiety; niepuste = tylko telegramy NetVar o tych ID
 };
 
 struct NvrConfigResult
@@ -108,12 +114,164 @@ inline bool NvrParseUInt(const std::string& s, uint32_t lo, uint32_t hi, uint32_
     return true;
 }
 
+inline std::string NvrLower(std::string s)
+{
+    for (size_t i = 0; i < s.size(); ++i)
+        if (s[i] >= 'A' && s[i] <= 'Z') s[i] = static_cast<char>(s[i] - 'A' + 'a');
+    return s;
+}
+
 inline std::string NvrTrim(const std::string& s)
 {
     size_t a = 0, b = s.size();
     while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r')) ++a;
     while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r')) --b;
     return s.substr(a, b - a);
+}
+
+inline bool NvrParseBool(std::string v, bool& out)
+{
+    v = NvrLower(v);
+    if (v == "yes" || v == "true" || v == "1" || v == "tak" || v == "on")  { out = true;  return true; }
+    if (v == "no"  || v == "false" || v == "0" || v == "nie" || v == "off") { out = false; return true; }
+    return false;
+}
+
+// "1202, 1203; 1300" -> lista portow (1..65535), bez duplikatow, max 64
+inline bool NvrParsePortList(const std::string& text, std::vector<uint16_t>& out, std::string& err)
+{
+    out.clear();
+    std::string cur;
+
+    for (size_t i = 0; i <= text.size(); ++i)
+    {
+        const char ch = i < text.size() ? text[i] : ',';
+        if (ch == ' ' || ch == '\t' || ch == ',' || ch == ';' || ch == '\r' || ch == '\n')
+        {
+            if (cur.empty())
+                continue;
+
+            uint32_t v = 0;
+            if (!NvrParseUInt(cur, 1, 65535, v))
+            {
+                err = "niepoprawny port '" + cur + "' (1..65535)";
+                return false;
+            }
+            bool dup = false;
+            for (size_t k = 0; k < out.size(); ++k)
+                if (out[k] == v) dup = true;
+            if (!dup)
+                out.push_back(static_cast<uint16_t>(v));
+            if (out.size() > 64)
+            {
+                err = "zbyt wiele portow (max 64)";
+                return false;
+            }
+            cur.clear();
+        }
+        else
+            cur += ch;
+    }
+    return true;
+}
+
+// "7+100-110" -> zakresy. Zwraca false i opis bledu przy niepoprawnej skladni.
+inline bool NvrParseIdSpec(const std::string& spec, NvrIdRanges& out, std::string& err)
+{
+    out.clear();
+    size_t pos = 0;
+
+    while (pos <= spec.size())
+    {
+        size_t end = spec.find('+', pos);
+        if (end == std::string::npos)
+            end = spec.size();
+
+        const std::string part = NvrTrim(spec.substr(pos, end - pos));
+        pos = end + 1;
+
+        if (part.empty())
+        {
+            err = "puste ID w liscie id:";
+            return false;
+        }
+
+        const size_t dash = part.find('-');
+        uint32_t lo = 0, hi = 0;
+
+        if (dash == std::string::npos)
+        {
+            if (!NvrParseUInt(part, 0, 65535, lo))
+            {
+                err = "niepoprawne ID '" + part + "' (0..65535)";
+                return false;
+            }
+            hi = lo;
+        }
+        else
+        {
+            if (!NvrParseUInt(part.substr(0, dash), 0, 65535, lo) ||
+                !NvrParseUInt(part.substr(dash + 1), 0, 65535, hi) || lo > hi)
+            {
+                err = "niepoprawny zakres ID '" + part + "'";
+                return false;
+            }
+        }
+
+        out.push_back(std::make_pair(static_cast<uint16_t>(lo), static_cast<uint16_t>(hi)));
+    }
+
+    return !out.empty();
+}
+
+inline std::string NvrFormatIdSpec(const NvrIdRanges& r)
+{
+    std::string s;
+    for (size_t i = 0; i < r.size(); ++i)
+    {
+        if (i) s += "+";
+        s += std::to_string(r[i].first);
+        if (r[i].second != r[i].first)
+            s += "-" + std::to_string(r[i].second);
+    }
+    return s;
+}
+
+// Pusta lista = pasuje kazde ID.
+inline bool NvrIdMatch(const NvrRuleCfg& c, uint16_t id)
+{
+    if (c.ids.empty())
+        return true;
+    for (size_t i = 0; i < c.ids.size(); ++i)
+        if (id >= c.ids[i].first && id <= c.ids[i].second)
+            return true;
+    return false;
+}
+
+// Typ wiadomosci NetVar (naglowek, offset 4). 0 = dane zmiennych; pozostale: SDO / potwierdzenia / bootup.
+inline std::string NvrMsgTypeName(uint32_t t)
+{
+    switch (t)
+    {
+        case 0:   return "dane zmiennych (PDO)";
+        case 1:   return "ODReadRequest";
+        case 2:   return "ODReadRequestReply";
+        case 3:   return "ODWriteRequest";
+        case 4:   return "ODWriteRequestReply";
+        case 5:   return "ODAcknowledgement";
+        case 6:   return "ODBootUpRequest";
+        case 20:  return "ODErrorReplyUnnown";
+        case 21:  return "ODErrorReplyItems";
+        case 22:  return "ODErrorReplyAccess";
+        case 23:  return "ODErrorReplyIdx";
+        case 24:  return "ODErrorReplySub";
+        case 25:  return "ODErrorReplyLen";
+        case 26:  return "ODErrorReplyWrongService";
+        case 27:  return "ODErrorReplyTimeOut";
+        case 28:  return "ODErrorReplyCPUStopped";
+        case 100: return "ODStateBusy";
+        default:  return "nieznany typ";
+    }
 }
 
 inline std::string NvrIpToString(uint32_t ip)
@@ -195,14 +353,39 @@ inline NvrConfigResult NvrParseConfig(const std::string& text, size_t maxRules =
 
         const std::string prefix = "linia " + std::to_string(lineNo) + ": ";
 
-        if (tok.size() != 4)
+        if (tok.size() < 4)
         {
-            result.errors.push_back(prefix + "oczekiwano 4 pol (ip_nadawcy port_odb ip_docelowy port_docel)");
+            result.errors.push_back(prefix + "oczekiwano 4 pol (ip_nadawcy port_odb ip_docelowy port_docel) i opcjonalnie id:LISTA");
             continue;
         }
 
-        NvrRuleCfg r{};
+        NvrRuleCfg r;
+        r.srcIp = 0;
+        r.listenPort = 0;
+        r.dstIp = 0;
+        r.dstPort = 0;
         r.line = lineNo;
+
+        if (tok.size() >= 5)
+        {
+            const std::string low = NvrLower(tok[4]);
+            if (low.compare(0, 3, "id:") != 0)
+            {
+                result.errors.push_back(prefix + "piate pole musi miec postac id:LISTA, np. id:7+100-110");
+                continue;
+            }
+
+            std::string spec = tok[4].substr(3);
+            for (size_t k = 5; k < tok.size(); ++k)     // "id:1+2, 3" (przecinek = separator pol)
+                spec += "+" + tok[k];
+
+            std::string idErr;
+            if (!NvrParseIdSpec(spec, r.ids, idErr))
+            {
+                result.errors.push_back(prefix + idErr);
+                continue;
+            }
+        }
 
         if (!NvrParseIPv4(tok[0], r.srcIp))
         { result.errors.push_back(prefix + "niepoprawny ip nadawcy '" + tok[0] + "'"); continue; }
@@ -220,7 +403,7 @@ inline NvrConfigResult NvrParseConfig(const std::string& text, size_t maxRules =
         {
             const NvrRuleCfg& o = result.rules[i];
             if (o.srcIp == r.srcIp && o.listenPort == r.listenPort &&
-                o.dstIp == r.dstIp && o.dstPort == r.dstPort)
+                o.dstIp == r.dstIp && o.dstPort == r.dstPort && o.ids == r.ids)
             { dup = true; break; }
         }
         if (dup)
@@ -257,18 +440,18 @@ struct NvrSettingsFile
 {
     uint32_t logMaxMb;
     uint32_t maxPps;
+    bool     netvarLog;          // wykrywanie ID NetVar + zapis do CSV
+    uint32_t netvarIntervalS;    // co ile sekund aktualizowac CSV (1..3600)
+    uint32_t netvarMaxEntries;   // limit wpisow (nadawca, port, typ, ID): 16..10000
+    std::vector<uint16_t>      netvarPorts;   // porty nasluchu monitora (niezaleznie od regul)
     std::vector<NvrAdapterSel> adapters;
     std::vector<std::string>   errors;
 
-    NvrSettingsFile() : logMaxMb(1), maxPps(2000) {}
+    NvrSettingsFile() : logMaxMb(1), maxPps(2000), netvarLog(false), netvarIntervalS(5), netvarMaxEntries(1024)
+    {
+        netvarPorts.push_back(1202);
+    }
 };
-
-inline std::string NvrLower(std::string s)
-{
-    for (size_t i = 0; i < s.size(); ++i)
-        if (s[i] >= 'A' && s[i] <= 'Z') s[i] = static_cast<char>(s[i] - 'A' + 'a');
-    return s;
-}
 
 inline NvrSettingsFile NvrParseSettings(const std::string& text)
 {
@@ -315,6 +498,30 @@ inline NvrSettingsFile NvrParseSettings(const std::string& text)
             if (!NvrParseUInt(val, 0, 1000000, st.maxPps))
                 st.errors.push_back(pfx + "max_pps oczekuje liczby 0..1000000");
         }
+        else if (key == "netvar_log")
+        {
+            if (!NvrParseBool(val, st.netvarLog))
+                st.errors.push_back(pfx + "netvar_log oczekuje 0/1 (yes/no)");
+        }
+        else if (key == "netvar_interval_s")
+        {
+            if (!NvrParseUInt(val, 1, 3600, st.netvarIntervalS))
+                st.errors.push_back(pfx + "netvar_interval_s oczekuje liczby 1..3600");
+        }
+        else if (key == "netvar_max_entries")
+        {
+            if (!NvrParseUInt(val, 16, 10000, st.netvarMaxEntries))
+                st.errors.push_back(pfx + "netvar_max_entries oczekuje liczby 16..10000");
+        }
+        else if (key == "netvar_ports")
+        {
+            std::vector<uint16_t> ports;
+            std::string perr;
+            if (!NvrParsePortList(val, ports, perr) || ports.empty())
+                st.errors.push_back(pfx + "netvar_ports: " + (perr.empty() ? std::string("pusta lista") : perr));
+            else
+                st.netvarPorts = ports;
+        }
         else if (key == "adapter")
         {
             // {GUID}|rx|tx|nazwa
@@ -350,6 +557,13 @@ inline std::string NvrFormatSettings(const NvrSettingsFile& st)
     o += "# NetVar repeater - ustawienia (zarzadzane przez okno konfiguracji; reguly sa w config.txt)\r\n";
     o += "log_max_mb = " + std::to_string(st.logMaxMb) + "\r\n";
     o += "max_pps = " + std::to_string(st.maxPps) + "\r\n";
+    o += "netvar_log = " + std::string(st.netvarLog ? "1" : "0") + "\r\n";
+    o += "netvar_interval_s = " + std::to_string(st.netvarIntervalS) + "\r\n";
+    o += "netvar_max_entries = " + std::to_string(st.netvarMaxEntries) + "\r\n";
+    o += "netvar_ports = ";
+    for (size_t i = 0; i < st.netvarPorts.size(); ++i)
+        o += (i ? "," : "") + std::to_string(st.netvarPorts[i]);
+    o += "\r\n";
     o += "# adapter = {GUID}|odbior|wysylanie|nazwa\r\n";
     for (size_t i = 0; i < st.adapters.size(); ++i)
         o += "adapter = " + st.adapters[i].guid + "|" + (st.adapters[i].rx ? "1" : "0") + "|" +
