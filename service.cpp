@@ -25,6 +25,8 @@
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
+#include <algorithm>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -58,6 +60,8 @@ static HANDLE                g_stopEvent = nullptr;
 static const int NUM_PIPE_THREADS = 3;   // status odpowiada nawet gdy trwa Start/Reset
 static HANDLE g_pipeThreads[NUM_PIPE_THREADS] = { nullptr, nullptr, nullptr };
 static HANDLE g_supervisor = nullptr;
+static HANDLE g_writer = nullptr;
+static CRITICAL_SECTION g_idCs;     // tabela wykrytych ID NetVar
 
 static uint64_t NowFileTime()
 {
@@ -342,11 +346,21 @@ static std::atomic<uint64_t> g_nextRetryTick(0);
 static std::atomic<uint64_t> g_totalSeen(0);
 static std::atomic<uint64_t> g_totalIgnored(0);
 static std::atomic<uint64_t> g_totalLoop(0);
+static std::atomic<uint64_t> g_totalNetvar(0);
+static std::atomic<uint64_t> g_totalNetvarOther(0);
+static std::atomic<uint32_t> g_netvarMaxEntries(1024);
+static std::atomic<uint64_t> g_totalNetvarRejected(0);
+static std::atomic<uint64_t> g_totalNonNetvar(0);
+static std::atomic<uint64_t> g_idOverflow(0);
+static std::atomic<bool>     g_netvarOn(false);
+static std::atomic<uint32_t> g_netvarIntervalS(5);
+static std::set<uint16_t>    g_monitorPorts;      // zmieniane tylko gdy relay stoi (LoadRules)
 
 static std::string RuleName(const NvrRuleCfg& c)
 {
     return NvrIpToString(c.srcIp) + ":" + std::to_string(c.listenPort) + " -> " +
-           NvrIpToString(c.dstIp) + ":" + std::to_string(c.dstPort);
+           NvrIpToString(c.dstIp) + ":" + std::to_string(c.dstPort) +
+           (c.ids.empty() ? std::string() : " id:" + NvrFormatIdSpec(c.ids));
 }
 
 // ------------------------------------------------------------
@@ -653,6 +667,411 @@ static bool ParseUdp(const unsigned char* p, UINT len,
 }
 
 // ------------------------------------------------------------
+// NetVar (CODESYS / WAGO): rozpoznanie telegramu i tabela wykrytych ID
+// Naglowek 20 B, little-endian: Identity(0..3)=00 2D 53 33, typ(4..7), Index(8..9),
+// SubIndex(10..11), Items(12..13), Length(14..15), Counter(16..17), Flags(18), Checksum(19)
+// ------------------------------------------------------------
+struct NetVarInfo
+{
+    uint32_t msgType;
+    uint16_t index, sub, items, length, counter;
+    uint8_t  flags, checksum;
+};
+
+enum NvClass { NV_NOT = 0, NV_BADLEN = 1, NV_OTHERTYPE = 2, NV_VALID = 3 };
+
+// NV_VALID     - sygnatura OK, typ wiadomosci = 0, Length = dlugosc datagramu (dane zmiennych)
+// NV_OTHERTYPE - sygnatura OK, typ != 0 (SDO, potwierdzenia, bootup, bledy) - logowane z numerem typu
+// NV_BADLEN    - sygnatura OK, typ 0, ale Length != dlugosc datagramu (uszkodzony / niekompletny)
+// NV_NOT       - to nie jest NetVar
+static NvClass ClassifyNetVar(const unsigned char* p, UINT len, NetVarInfo& nv)
+{
+    if (len < 20 || p[0] != 0x00 || p[1] != 0x2D || p[2] != 0x53 || p[3] != 0x33)
+        return NV_NOT;
+
+    nv.msgType = static_cast<uint32_t>(p[4]) | (static_cast<uint32_t>(p[5]) << 8) |
+                 (static_cast<uint32_t>(p[6]) << 16) | (static_cast<uint32_t>(p[7]) << 24);
+    nv.index   = static_cast<uint16_t>(p[8]  | (p[9]  << 8));
+    nv.sub     = static_cast<uint16_t>(p[10] | (p[11] << 8));
+    nv.items   = static_cast<uint16_t>(p[12] | (p[13] << 8));
+    nv.length  = static_cast<uint16_t>(p[14] | (p[15] << 8));
+    nv.counter = static_cast<uint16_t>(p[16] | (p[17] << 8));
+    nv.flags = p[18];
+    nv.checksum = p[19];
+
+    if (nv.msgType != 0)
+        return NV_OTHERTYPE;
+
+    return nv.length == len ? NV_VALID : NV_BADLEN;
+}
+
+struct IdKey
+{
+    uint32_t ip;
+    uint16_t port;
+    uint32_t type;     // typ wiadomosci (0 = dane zmiennych)
+    uint16_t id;
+
+    bool operator<(const IdKey& o) const
+    {
+        if (ip != o.ip) return ip < o.ip;      // grupowanie po nadawcy
+        if (port != o.port) return port < o.port;
+        if (type != o.type) return type < o.type;
+        return id < o.id;
+    }
+};
+
+static const size_t MAX_SUBS_TRACKED = 1024;
+
+struct IdEntry
+{
+    uint64_t packets, firstSeen, lastSeen;
+    uint32_t lastCounter, rxIf;
+    uint16_t minLen, maxLen, maxItems;
+    uint8_t  flags, checksum;
+    bool     checksumChanged, sawMulti, sawSub;
+    std::vector<uint16_t> subs;     // posortowane, rozne SubIndex (kompaktowo: 2 B na pozycje)
+
+    IdEntry() : packets(0), firstSeen(0), lastSeen(0), lastCounter(0), rxIf(0),
+                minLen(0xFFFF), maxLen(0), maxItems(0), flags(0), checksum(0),
+                checksumChanged(false), sawMulti(false), sawSub(false) {}
+};
+
+static std::map<IdKey, IdEntry> g_ids;                 // pod g_idCs
+static std::atomic<bool>        g_idDirty(false);
+static std::atomic<uint32_t>    g_idNewLogged(0);
+
+static void RecordNetvar(uint32_t srcIp, uint16_t port, const NetVarInfo& nv, UINT plen, uint32_t rxIf)
+{
+    const uint64_t now = NowFileTime();
+    bool isNew = false, overflow = false;
+
+    IdKey k;
+    k.ip = srcIp;
+    k.port = port;
+    k.type = nv.msgType;
+    k.id = nv.index;
+
+    EnterCriticalSection(&g_idCs);
+
+    std::map<IdKey, IdEntry>::iterator it = g_ids.find(k);
+    if (it == g_ids.end())
+    {
+        if (g_ids.size() >= g_netvarMaxEntries.load())
+            overflow = true;
+        else
+        {
+            it = g_ids.insert(std::make_pair(k, IdEntry())).first;
+            it->second.firstSeen = now;
+            isNew = true;
+        }
+    }
+
+    if (!overflow)
+    {
+        IdEntry& e = it->second;
+        e.packets++;
+        e.lastSeen = now;
+        e.lastCounter = nv.counter;
+        e.rxIf = rxIf;
+
+        if (plen < e.minLen) e.minLen = static_cast<uint16_t>(plen);
+        if (plen > e.maxLen) e.maxLen = static_cast<uint16_t>(plen);
+
+        // znaczenie Flags / Checksum / Items / SubIndex znamy tylko dla typu 0 (dane zmiennych)
+        if (nv.msgType == 0)
+        {
+            if (e.packets > 1 && nv.checksum != e.checksum)
+                e.checksumChanged = true;
+            e.checksum = nv.checksum;
+            e.flags = nv.flags;
+
+            if (nv.items > 1) e.sawMulti = true;
+            if (nv.sub > 0)   e.sawSub = true;
+            if (nv.items > e.maxItems) e.maxItems = nv.items;
+
+            if (e.subs.size() < MAX_SUBS_TRACKED)
+            {
+                std::vector<uint16_t>::iterator pos = std::lower_bound(e.subs.begin(), e.subs.end(), nv.sub);
+                if (pos == e.subs.end() || *pos != nv.sub)
+                    e.subs.insert(pos, nv.sub);
+            }
+        }
+    }
+
+    LeaveCriticalSection(&g_idCs);
+
+    g_idDirty.store(true);
+
+    if (overflow)
+    {
+        if (g_idOverflow.fetch_add(1) == 0)
+            Log("OSTRZEŻENIE: monitor NetVar osiągnął limit %u wpisów (nadawca/port/typ/ID) - nowe wpisy są pomijane do Resetu "
+                "(limit ustawisz w oknie konfiguracji, zakładka Ustawienia)", g_netvarMaxEntries.load());
+    }
+    else if (isNew && g_idNewLogged.fetch_add(1) < 200)
+    {
+        if (nv.msgType == 0)
+            Log("NetVar: nowy nadawca/ID: %s port %u ID %u", NvrIpToString(srcIp).c_str(), port, nv.index);
+        else
+            Log("NetVar: telegram o typie %u (%s) od %s port %u, Index %u", nv.msgType,
+                NvrMsgTypeName(nv.msgType).c_str(), NvrIpToString(srcIp).c_str(), port, nv.index);
+    }
+}
+
+// Wiersz tabeli (kopia pod blokada) - wspolny dla CSV i odpowiedzi do tray
+struct IdRow
+{
+    uint32_t ip;
+    uint16_t port, id;
+    uint32_t type;
+    uint32_t mode, vars;          // mode: 0 nieokreslony, 1 spakowana, 2 niespakowana, 3 mieszana
+    uint16_t minLen, maxLen;
+    uint8_t  flags, checksum;
+    bool     checksumChanged;
+    uint32_t counter, rxIf;
+    uint64_t packets, first, last;
+    std::vector<uint16_t> rules;  // numery regul (od 1), ktore obejmuja ten pakiet
+};
+
+static void SnapshotIds(std::vector<IdRow>& rows)
+{
+    rows.clear();
+
+    EnterCriticalSection(&g_idCs);
+
+    for (std::map<IdKey, IdEntry>::const_iterator it = g_ids.begin(); it != g_ids.end(); ++it)
+    {
+        const IdEntry& e = it->second;
+        IdRow r;
+        r.ip = it->first.ip;
+        r.port = it->first.port;
+        r.id = it->first.id;
+        r.type = it->first.type;
+        r.mode = (e.sawMulti && e.sawSub) ? 3u : e.sawMulti ? 1u : e.sawSub ? 2u : 0u;
+
+        const uint32_t subCount = static_cast<uint32_t>(e.subs.size());
+        r.vars = r.mode == 2 ? subCount : r.mode == 3 ? (subCount > e.maxItems ? subCount : e.maxItems) : e.maxItems;
+
+        r.minLen = e.minLen;
+        r.maxLen = e.maxLen;
+        r.flags = e.flags;
+        r.checksum = e.checksum;
+        r.checksumChanged = e.checksumChanged;
+        r.counter = e.lastCounter;
+        r.rxIf = e.rxIf;
+        r.packets = e.packets;
+        r.first = e.firstSeen;
+        r.last = e.lastSeen;
+        rows.push_back(r);
+    }
+
+    LeaveCriticalSection(&g_idCs);
+}
+
+static void CopyRuleCfgs(std::vector<NvrRuleCfg>& cfgs)
+{
+    cfgs.clear();
+    EnterCriticalSection(&g_dataCs);
+    for (size_t i = 0; i < g_rules.size(); ++i)
+        cfgs.push_back(g_rules[i]->cfg);
+    LeaveCriticalSection(&g_dataCs);
+}
+
+// Ktore reguly obejmuja dany (nadawca, port, ID) - kazda regula dziala niezaleznie.
+static void AssignRuleUsage(std::vector<IdRow>& rows, const std::vector<NvrRuleCfg>& cfgs)
+{
+    for (size_t k = 0; k < rows.size(); ++k)
+    {
+        for (size_t i = 0; i < cfgs.size(); ++i)
+        {
+            if (cfgs[i].listenPort != rows[k].port)
+                continue;
+            if (cfgs[i].srcIp != 0 && cfgs[i].srcIp != rows[k].ip)
+                continue;
+            // regula z id: obejmuje tylko telegramy danych (typ 0) o pasujacym ID
+            if (!cfgs[i].ids.empty() && (rows[k].type != 0 || !NvrIdMatch(cfgs[i], rows[k].id)))
+                continue;
+            rows[k].rules.push_back(static_cast<uint16_t>(i + 1));
+        }
+    }
+}
+
+// ---- zapis CSV ----
+static std::string FmtLocalTime(uint64_t ft64)
+{
+    if (ft64 == 0)
+        return "";
+
+    FILETIME utc, local;
+    utc.dwLowDateTime = static_cast<DWORD>(ft64 & 0xFFFFFFFFu);
+    utc.dwHighDateTime = static_cast<DWORD>(ft64 >> 32);
+    FileTimeToLocalFileTime(&utc, &local);
+    SYSTEMTIME st;
+    FileTimeToSystemTime(&local, &st);
+
+    char b[40];
+    std::snprintf(b, sizeof(b), "%04d-%02d-%02d %02d:%02d:%02d", st.wYear, st.wMonth, st.wDay,
+                  st.wHour, st.wMinute, st.wSecond);
+    return b;
+}
+
+static std::string CsvQuote(const std::string& s)
+{
+    std::string o = "\"";
+    for (size_t i = 0; i < s.size(); ++i)
+    {
+        if (s[i] == '"') o += "\"\"";
+        else if (s[i] == '\r' || s[i] == '\n') o += ' ';
+        else o += s[i];
+    }
+    o += "\"";
+    return o;
+}
+
+static const char* PackText(uint32_t mode)
+{
+    return mode == 1 ? "TAK" : mode == 2 ? "NIE" : mode == 3 ? "MIESZANA" : "?";
+}
+
+static std::string Hex2(unsigned v)
+{
+    char b[8];
+    std::snprintf(b, sizeof(b), "0x%02X", v & 0xFFu);
+    return b;
+}
+
+// Zapisuje caly plik (nadawca -> ID), atomowo przez plik tymczasowy.
+// Separator ';' i BOM UTF-8, zeby plik otwieral sie poprawnie w Excelu (polskie ustawienia regionalne).
+static bool WriteNetvarCsv()
+{
+    std::vector<IdRow> rows;
+    SnapshotIds(rows);
+
+    std::vector<NvrRuleCfg> rules;
+    std::vector<IfAddr> ifs;
+    EnterCriticalSection(&g_dataCs);
+    for (size_t i = 0; i < g_rules.size(); ++i)
+        rules.push_back(g_rules[i]->cfg);
+    ifs = g_ifTable;
+    LeaveCriticalSection(&g_dataCs);
+
+    AssignRuleUsage(rows, rules);
+
+    std::string o = "\xEF\xBB\xBF";
+    o += "ip_nadawcy;port;id_listy;typ;typ_opis;pack_variables;liczba_zmiennych;rozmiar_min_B;rozmiar_max_B;flagi;"
+         "suma_zadana;checksum;checksum_zmienny;licznik_ostatni;pakiety;pierwszy_pakiet;ostatni_pakiet;"
+         "karta_odbiorcza;uzyte_w_regule;reguly\r\n";
+
+    for (size_t i = 0; i < rows.size(); ++i)
+    {
+        const IdRow& r = rows[i];
+
+        std::string card;
+        for (size_t k = 0; k < ifs.size(); ++k)
+            if (ifs[k].ifIdx == r.rxIf)
+            {
+                card = Utf8(ifs[k].name) + " (" + NvrIpToString(ifs[k].ip) + ")";
+                break;
+            }
+        if (card.empty() && r.rxIf != 0)
+            card = "if " + std::to_string(r.rxIf);
+
+        std::string ruleText;
+        for (size_t k = 0; k < r.rules.size(); ++k)
+        {
+            if (k) ruleText += " | ";
+            ruleText += "#" + std::to_string(r.rules[k]) + " " + RuleName(rules[r.rules[k] - 1]);
+        }
+
+        const bool data = (r.type == 0);     // Flags / Checksum / Items / SubIndex maja znaczenie tylko dla typu 0
+
+        o += NvrIpToString(r.ip) + ";" + std::to_string(r.port) + ";" + std::to_string(r.id) + ";" +
+             std::to_string(r.type) + ";" + CsvQuote(NvrMsgTypeName(r.type)) + ";" +
+             (data ? PackText(r.mode) : "-") + ";" + (data ? std::to_string(r.vars) : std::string("-")) + ";" +
+             std::to_string(r.minLen) + ";" + std::to_string(r.maxLen) + ";" +
+             (data ? Hex2(r.flags) : std::string("-")) + ";" + (data ? ((r.flags & 2) ? "TAK" : "NIE") : "-") + ";" +
+             (data ? Hex2(r.checksum) : std::string("-")) + ";" +
+             (data ? (r.checksumChanged ? "TAK" : "NIE") : "-") + ";" +
+             std::to_string(r.counter) + ";" + std::to_string(r.packets) + ";" +
+             FmtLocalTime(r.first) + ";" + FmtLocalTime(r.last) + ";" + CsvQuote(card) + ";" +
+             (r.rules.empty() ? "NIE" : "TAK") + ";" + CsvQuote(ruleText) + "\r\n";
+    }
+
+    CreateDirectoryW(NvrDataDir().c_str(), nullptr);
+
+    const std::wstring path = NvrNetvarCsvPath();
+    const std::wstring tmp = path + L".tmp";
+
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return false;
+
+    DWORD written = 0;
+    const BOOL ok = WriteFile(h, o.data(), static_cast<DWORD>(o.size()), &written, nullptr);
+    CloseHandle(h);
+
+    if (!ok || written != o.size())
+    {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+
+    // plik docelowy moze byc otwarty w Excelu (blokada) - wtedy MoveFileEx zwroci blad i ponowimy
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+
+    return true;
+}
+
+// Aktualizuje CSV w miare wykrywania nowych ramek, nie czesciej niz co netvar_interval_s.
+static DWORD WINAPI NetvarWriterThread(void*)
+{
+    ULONGLONG lastWrite = 0;
+    ULONGLONG lastFailLog = 0;
+
+    for (;;)
+    {
+        const bool stopping = (WaitForSingleObject(g_stopEvent, 500) != WAIT_TIMEOUT);
+
+        if (g_netvarOn.load() && g_idDirty.load())
+        {
+            const ULONGLONG now = GetTickCount64();
+            const ULONGLONG interval = static_cast<ULONGLONG>(g_netvarIntervalS.load()) * 1000ull;
+
+            if (stopping || lastWrite == 0 || now - lastWrite >= interval)
+            {
+                g_idDirty.store(false);
+
+                if (WriteNetvarCsv())
+                {
+                    lastWrite = now;
+                }
+                else
+                {
+                    g_idDirty.store(true);          // ponow przy nastepnym cyklu
+                    lastWrite = now;
+                    if (lastFailLog == 0 || now - lastFailLog > 300000ull)
+                    {
+                        Log("OSTRZEŻENIE: nie można zapisać %s (plik otwarty w innym programie?) - ponawiam",
+                            Utf8(NvrNetvarCsvPath()).c_str());
+                        lastFailLog = now;
+                    }
+                }
+            }
+        }
+
+        if (stopping)
+            break;
+    }
+
+    return 0;
+}
+
+// ------------------------------------------------------------
 // Przekazywanie jednego pakietu
 //
 // Liczniki reguly (spojne): received = forwarded + errors + skipped
@@ -862,6 +1281,33 @@ static DWORD WINAPI RelayThread(void*)
             }
         }
 
+        // NetVar: monitor ID dziala na portach monitora niezaleznie od regul
+        NetVarInfo nv;
+        std::memset(&nv, 0, sizeof(nv));
+        NvClass cls = NV_NOT;
+        bool classified = false;
+
+        if (g_netvarOn.load() && g_monitorPorts.count(dstPort) != 0)
+        {
+            cls = ClassifyNetVar(payload, plen, nv);
+            classified = true;
+
+            if (cls == NV_VALID)
+            {
+                g_totalNetvar.fetch_add(1);
+                RecordNetvar(srcIp, dstPort, nv, plen, addr.ifIdx);
+            }
+            else if (cls == NV_OTHERTYPE)
+            {
+                g_totalNetvarOther.fetch_add(1);
+                RecordNetvar(srcIp, dstPort, nv, plen, addr.ifIdx);      // loguj takze typ != 0
+            }
+            else if (cls == NV_BADLEN)
+                g_totalNetvarRejected.fetch_add(1);
+            else
+                g_totalNonNetvar.fetch_add(1);
+        }
+
         bool matched = false;
 
         for (size_t i = 0; i < g_rules.size(); ++i)
@@ -872,6 +1318,18 @@ static DWORD WINAPI RelayThread(void*)
                 continue;
             if (r.cfg.srcIp != 0 && r.cfg.srcIp != srcIp)
                 continue;
+
+            // regula z id: tylko poprawne telegramy NetVar o wskazanych ID
+            if (!r.cfg.ids.empty())
+            {
+                if (!classified)
+                {
+                    cls = ClassifyNetVar(payload, plen, nv);
+                    classified = true;
+                }
+                if (cls != NV_VALID || !NvrIdMatch(r.cfg, nv.index))
+                    continue;
+            }
 
             matched = true;
             r.received.fetch_add(1);
@@ -930,7 +1388,11 @@ static void EnsureDefaultConfig()
         "# 0.0.0.0   1202 192.168.1.10   1203\r\n"
         "# 10.0.0.1  1203 192.170.10.3   1203\r\n"
         "# 0.0.0.0   1202 192.170.10.4   1202\r\n"
-        "# 10.0.0.1  1203 255.255.255.255 1203\r\n";
+        "# 10.0.0.1  1203 255.255.255.255 1203\r\n"
+        "#\r\n"
+        "# Opcjonalne piąte pole id: = przekazuj tylko wybrane ID list NetVar (CODESYS/WAGO):\r\n"
+        "# 10.0.0.40 1202 192.168.1.10 1202 id:7+100-110\r\n"
+        "# Wykrywanie nadawców i ID (plik netvar_ids.csv) włączasz w oknie konfiguracji, zakładka Ustawienia.\r\n";
 
     HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -992,6 +1454,12 @@ static void LoadRules(bool keepCounters)
     g_settings = st;
     g_maxPps.store(st.maxPps);
     g_logMaxMb.store(st.logMaxMb);
+    g_netvarOn.store(st.netvarLog);
+    g_netvarIntervalS.store(st.netvarIntervalS);
+    g_netvarMaxEntries.store(st.netvarMaxEntries);
+    g_monitorPorts.clear();
+    for (size_t i = 0; i < st.netvarPorts.size(); ++i)
+        g_monitorPorts.insert(st.netvarPorts[i]);
 
     if (!haveSettings)
         Log("Brak settings.ini - ustawienia domyślne (karty fizyczne włączone, wirtualne wyłączone)");
@@ -1009,7 +1477,7 @@ static void LoadRules(bool keepCounters)
             {
                 const NvrRuleCfg& o = g_rules[j]->cfg;
                 if (o.srcIp == r->cfg.srcIp && o.listenPort == r->cfg.listenPort &&
-                    o.dstIp == r->cfg.dstIp && o.dstPort == r->cfg.dstPort)
+                    o.dstIp == r->cfg.dstIp && o.dstPort == r->cfg.dstPort && o.ids == r->cfg.ids)
                 {
                     const Rule& old = *g_rules[j];
                     r->received.store(old.received.load());
@@ -1047,11 +1515,34 @@ static void LoadRules(bool keepCounters)
         g_totalSeen.store(0);
         g_totalIgnored.store(0);
         g_totalLoop.store(0);
+        g_totalNetvar.store(0);
+        g_totalNetvarOther.store(0);
+        g_totalNetvarRejected.store(0);
+        g_totalNonNetvar.store(0);
+        g_idOverflow.store(0);
+        g_idNewLogged.store(0);
+
+        EnterCriticalSection(&g_idCs);
+        g_ids.clear();
+        LeaveCriticalSection(&g_idCs);
     }
+
+    // przy wlaczonym monitorze plik CSV powstaje od razu (naglowek), potem jest aktualizowany
+    if (st.netvarLog)
+        g_idDirty.store(true);
 
     Log("Konfiguracja: %u reguł, %u błędnych linii; ustawienia: max_pps=%u, log_max_mb=%u, kart w settings.ini=%u",
         static_cast<unsigned>(cfg.rules.size()), static_cast<unsigned>(cfg.errors.size()),
         st.maxPps, st.logMaxMb, static_cast<unsigned>(st.adapters.size()));
+
+    if (st.netvarLog)
+    {
+        std::string ports;
+        for (size_t i = 0; i < st.netvarPorts.size(); ++i)
+            ports += (i ? "," : "") + std::to_string(st.netvarPorts[i]);
+        Log("Monitor ID NetVar: WŁĄCZONY, porty %s, zapis do %s co %u s, limit wpisów %u", ports.c_str(),
+            Utf8(NvrNetvarCsvPath()).c_str(), st.netvarIntervalS, st.netvarMaxEntries);
+    }
 
     for (size_t i = 0; i < cfg.errors.size() && i < 20; ++i)
         Log("  odrzucono: %s", cfg.errors[i].c_str());
@@ -1062,6 +1553,8 @@ static std::string BuildFilter()
     std::set<uint16_t> ports;
     for (size_t i = 0; i < g_rules.size(); ++i)
         ports.insert(g_rules[i]->cfg.listenPort);
+    if (g_netvarOn.load())
+        ports.insert(g_monitorPorts.begin(), g_monitorPorts.end());   // porty monitora NetVar
 
     // Tylko pakiety przychodzace, nie-loopback, IPv4 UDP na portach z regul.
     // (nadawca jest dopasowywany w kodzie - filtr WinDivert ma limit dlugosci)
@@ -1088,7 +1581,8 @@ static DWORD EngineStart(bool keepCounters)
     EngineStop();
     LoadRules(keepCounters);
 
-    if (g_rules.empty())
+    // bez regul usluga moze pracowac tylko jako monitor ID NetVar (odkrywanie nadawcow)
+    if (g_rules.empty() && !g_netvarOn.load())
     {
         g_lastError.store(NVR_ERR_NO_RULES);
         return NVR_ERR_NO_RULES;
@@ -1279,14 +1773,31 @@ static void FillIf(NvrIfInfo& out, uint32_t ifIdx)
     }
 }
 
-static uint32_t BuildReply(std::vector<unsigned char>& out, DWORD commandResult)
+static uint32_t BuildReply(std::vector<unsigned char>& out, DWORD commandResult, bool withIds)
 {
+    // tabela ID (polecenie NETVAR) - przygotowana poza blokada g_dataCs
+    std::vector<IdRow> rows;
+    if (withIds)
+    {
+        SnapshotIds(rows);
+        std::vector<NvrRuleCfg> cfgs;
+        CopyRuleCfgs(cfgs);
+        AssignRuleUsage(rows, cfgs);
+    }
+
+    uint32_t idTotal = 0;
+    EnterCriticalSection(&g_idCs);
+    idTotal = static_cast<uint32_t>(g_ids.size());
+    LeaveCriticalSection(&g_idCs);
+
     EnterCriticalSection(&g_dataCs);
 
-    size_t n = g_rules.size();
+    size_t n = withIds ? 0 : g_rules.size();
     if (n > NVR_MAX_RULES) n = NVR_MAX_RULES;
+    const size_t nIds = withIds ? (rows.size() < NVR_MAX_IDS ? rows.size() : static_cast<size_t>(NVR_MAX_IDS)) : 0;
 
-    const uint32_t size = static_cast<uint32_t>(sizeof(NvrReplyHeader) + n * sizeof(NvrRuleStatus));
+    const uint32_t size = static_cast<uint32_t>(sizeof(NvrReplyHeader) + n * sizeof(NvrRuleStatus) +
+                                                nIds * sizeof(NvrIdEntry));
     out.assign(size, 0);
 
     NvrReplyHeader* h = reinterpret_cast<NvrReplyHeader*>(out.data());
@@ -1297,10 +1808,19 @@ static uint32_t BuildReply(std::vector<unsigned char>& out, DWORD commandResult)
     h->userStopped = g_userStopped.load() ? 1u : 0u;
     h->maxPps = g_maxPps.load();
     h->logMaxMb = g_logMaxMb.load();
+    h->netvarEnabled = g_netvarOn.load() ? 1u : 0u;
+    h->netvarMaxEntries = g_netvarMaxEntries.load();
+    h->idCount = static_cast<uint32_t>(nIds);
+    h->idTotal = idTotal;
     h->nowTime = NowFileTime();
     h->totalSeen = g_totalSeen.load();
     h->totalIgnored = g_totalIgnored.load();
     h->totalLoopDropped = g_totalLoop.load();
+    h->totalNetvar = g_totalNetvar.load();
+    h->totalNetvarOther = g_totalNetvarOther.load();
+    h->totalNetvarRejected = g_totalNetvarRejected.load();
+    h->totalNonNetvar = g_totalNonNetvar.load();
+    h->idOverflow = g_idOverflow.load();
     h->configErrorCount = g_cfgErrorCount;
     h->startTime = g_startTime;
     h->ruleCount = static_cast<uint32_t>(n);
@@ -1338,6 +1858,35 @@ static uint32_t BuildReply(std::vector<unsigned char>& out, DWORD commandResult)
         rs[i].txShown = shown;
         for (uint32_t k = 0; k < shown; ++k)
             FillIf(rs[i].txIf[k], r.txIf[k].load());
+
+        const std::string spec = NvrFormatIdSpec(r.cfg.ids);
+        std::strncpy(rs[i].idText, spec.c_str(), sizeof(rs[i].idText) - 1);
+    }
+
+    NvrIdEntry* es = reinterpret_cast<NvrIdEntry*>(out.data() + sizeof(NvrReplyHeader) + n * sizeof(NvrRuleStatus));
+
+    for (size_t i = 0; i < nIds; ++i)
+    {
+        const IdRow& r = rows[i];
+        es[i].srcIp = r.ip;
+        es[i].port = r.port;
+        es[i].listId = r.id;
+        es[i].msgType = r.type;
+        es[i].mode = r.mode;
+        es[i].varCount = r.vars;
+        es[i].minLen = r.minLen;
+        es[i].maxLen = r.maxLen;
+        es[i].flags = r.flags;
+        es[i].checksum = r.checksum;
+        es[i].checksumChanged = r.checksumChanged ? 1 : 0;
+        es[i].lastCounter = r.counter;
+        es[i].packets = r.packets;
+        es[i].firstSeen = r.first;
+        es[i].lastSeen = r.last;
+        FillIf(es[i].rxIf, r.rxIf);
+        es[i].ruleCount = static_cast<uint32_t>(r.rules.size());
+        for (size_t k = 0; k < r.rules.size() && k < 4; ++k)
+            es[i].rules[k] = r.rules[k];
     }
 
     LeaveCriticalSection(&g_dataCs);
@@ -1435,7 +1984,7 @@ static DWORD WINAPI PipeThread(void*)
                 if (req.command >= NVR_CMD_START && req.command <= NVR_CMD_RESET)
                     cmdResult = EngineCommand(req.command);
 
-                const uint32_t size = BuildReply(reply, cmdResult);
+                const uint32_t size = BuildReply(reply, cmdResult, req.command == NVR_CMD_NETVAR);
 
                 std::memset(&ov, 0, sizeof(ov));
                 ov.hEvent = ev;
@@ -1492,6 +2041,7 @@ static int RunCore(bool console)
     InitializeCriticalSection(&g_logCs);
     InitializeCriticalSection(&g_dataCs);
     InitializeCriticalSection(&g_ctlCs);
+    InitializeCriticalSection(&g_idCs);
 
     g_console = console;
     CreateDirectoryW(NvrDataDir().c_str(), nullptr);
@@ -1514,6 +2064,7 @@ static int RunCore(bool console)
         g_pipeThreads[i] = CreateThread(nullptr, 0, PipeThread, nullptr, 0, nullptr);
 
     g_supervisor = CreateThread(nullptr, 0, SupervisorThread, nullptr, 0, nullptr);
+    g_writer = CreateThread(nullptr, 0, NetvarWriterThread, nullptr, 0, nullptr);
 
     ReportServiceStatus(SERVICE_RUNNING);
 
@@ -1547,6 +2098,13 @@ static int RunCore(bool console)
         g_supervisor = nullptr;
     }
 
+    if (g_writer)       // koncowy zapis CSV przy zatrzymaniu
+    {
+        WaitForSingleObject(g_writer, 15000);
+        CloseHandle(g_writer);
+        g_writer = nullptr;
+    }
+
     EnterCriticalSection(&g_ctlCs);
     EngineStop();
     LeaveCriticalSection(&g_ctlCs);
@@ -1565,6 +2123,7 @@ static int RunCore(bool console)
 
     Log("=== NetVar repeater: zatrzymany ===");
 
+    DeleteCriticalSection(&g_idCs);
     DeleteCriticalSection(&g_ctlCs);
     DeleteCriticalSection(&g_dataCs);
     DeleteCriticalSection(&g_logCs);
